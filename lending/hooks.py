@@ -43,31 +43,6 @@ require_type_annotated_api_methods = True
 # app_include_css = "/assets/lending/css/lending.css"
 app_include_js = "lending.bundle.js"
 
-# fixtures
-fixtures = [
-	{"dt": "Role", "filters": [["role_name", "like", "Loan %"]]},
-	{"dt": "Workflow", "filters": [["name", "in", ("Loan Application Workflow", "Loan Lead Workflow")]]},
-	{"dt": "Workflow State", "filters": [["name", "not in", ("Rejected", "Approved", "Pending")]]},
-	{
-		"dt": "Workflow Action Master",
-		"filters": [["name", "not in", ("Reject", "Approve", "Review")]],
-	},
-	{
-		"dt": "Workflow Transition Tasks",
-		"filters": [
-			[
-				"name",
-				"in",
-				(
-					"Loan Lead Basic Rules",
-					"Loan Lead Pre-Qualification Rules",
-					"Loan Lead Knockout Rules",
-				),
-			]
-		],
-	},
-]
-
 
 # include js, css files in header of web template
 # web_include_css = "/assets/lending/css/lending.css"
@@ -88,6 +63,23 @@ fixtures = [
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
+
+# The Studio sidebar does not read these; portal.core.nav_items and portal.search do.
+portal_menu_items = [
+	{"title": "Account overview", "route": "/borrower-portal/overview"},
+	{"title": "Loan accounts", "route": "/borrower-portal/loans", "covers": "/borrower-portal/loan"},
+	{
+		"title": "Application",
+		"route": "/borrower-portal/applications",
+		"covers": "/borrower-portal/application",
+	},
+	{"title": "Statement of account", "route": "/borrower-portal/statement"},
+	{"title": "Interest certificate", "route": "/borrower-portal/certificate"},
+	{"title": "Personal details", "route": "/borrower-portal/profile"},
+]
+
+# Studio sends guests to the site's /login; borrowers get the portal's own page instead.
+page_renderer = "lending.portal.login.PortalLoginRedirect"
 
 # Home Pages
 # ----------
@@ -120,6 +112,12 @@ fixtures = [
 
 # before_install = "lending.install.before_install"
 after_install = "lending.install.after_install"
+
+after_migrate = [
+	"lending.loan_management.doctype.lending_settings.lending_settings.sync_portal_pages",
+	# Built from lending/portal/print_formats.py, not a fixture, so a lender's edits survive.
+	"lending.portal.print_formats.ensure",
+]
 
 # Uninstallation
 # ------------
@@ -240,11 +238,14 @@ repost_allowed_doctypes = [
 # ---------------
 
 scheduler_events = {
-	"daily": ["lending.telemetry.capture_daily_portfolio_pulse"],
+	"daily": [
+		"lending.telemetry.capture_daily_portfolio_pulse",
+		"lending.collateral.mutual_fund.nav_job.update_navs",
+	],
 	"daily_long": [
 		"lending.loan_management.doctype.process_loan_interest_accrual.process_loan_interest_accrual.schedule_accrual",
 		"lending.loan_management.doctype.process_loan_demand.process_loan_demand.process_daily_loan_demands",
-		"lending.loan_management.doctype.process_loan_security_shortfall.process_loan_security_shortfall.create_process_loan_security_shortfall",
+		"lending.loan_management.doctype.process_loan_security_shortfall.process_loan_security_shortfall.run_shortfall_check_job",
 		"lending.loan_management.doctype.process_loan_classification.process_loan_classification.create_process_loan_classification",
 		"lending.loan_management.doctype.process_collection_dunning.process_collection_dunning.create_process_collection_dunning",
 		"lending.loan_management.doctype.loan.loan.auto_close_loc_loans",
@@ -325,7 +326,7 @@ ignore_links_on_delete = [
 # Request Events
 # ----------------
 # before_request = ["lending.utils.before_request"]
-# after_request = ["lending.utils.after_request"]
+after_request = ["lending.portal.theme.after_request"]
 
 # Job Events
 # ----------
@@ -391,6 +392,8 @@ workflow_methods = [
 	}
 ]
 
+# Survive frappe.clear_cache(), so a migrate does not strand visitors mid-form.
+persistent_cache_keys = ["portal-apply-*"]
 # Another app adds its own provider by naming its adapter class here.
 # lending_integration_adapters = ["partner_app.adapters.experian.ExperianAdapter"]
 

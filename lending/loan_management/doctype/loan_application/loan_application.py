@@ -10,7 +10,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.model.mapper import get_mapped_doc
 from frappe.query_builder import Criterion
-from frappe.utils import cint, flt, fmt_money
+from frappe.utils import cint, flt, fmt_money, get_user_by_email
 
 from lending.loan_management.doctype.loan.loan import (
 	get_sanctioned_amount_limit,
@@ -23,6 +23,7 @@ from lending.loan_management.doctype.loan_repayment_schedule.utils import get_fr
 from lending.loan_management.doctype.loan_security_price.loan_security_price import (
 	get_loan_security_price,
 )
+from lending.portal.accounts import customer_for_email, customer_owning_email, link_portal_user
 
 
 class LoanApplication(Document):
@@ -50,12 +51,14 @@ class LoanApplication(Document):
 		applicant_name: DF.Data | None
 		applicant_phone_number: DF.Phone | None
 		applicant_type: DF.Literal["Employee", "Customer"]
+		bank_account: DF.Link | None
 		city: DF.Data | None
 		co_applicants: DF.Table[LoanCoApplicants]
 		company: DF.Link
 		decision: DF.Link | None
 		country: DF.Link | None
 		documents: DF.Table[LoanApplicationDocument]
+		esign_reference: DF.Data | None
 		is_secured_loan: DF.Check
 		is_term_loan: DF.Check
 		loan_amount: DF.Currency
@@ -63,6 +66,7 @@ class LoanApplication(Document):
 		loan_product: DF.Link
 		loan_purpose: DF.Link | None
 		maximum_loan_amount: DF.Currency
+		portal_collateral: DF.Literal["", "Mutual Funds", "Shares", "Gold", "Vehicle"]
 		posting_date: DF.Date
 		proposed_pledges: DF.Table[ProposedPledge]
 		rate_of_interest: DF.Percent
@@ -70,6 +74,8 @@ class LoanApplication(Document):
 		repayment_frequency: DF.Literal["Monthly", "Weekly", "Bi-Weekly", "Quarterly"]
 		repayment_method: DF.Literal["", "Repay Fixed Amount per Period", "Repay Over Number of Periods"]
 		repayment_periods: DF.Int
+		sanction_letter: DF.Attach | None
+		signed_on: DF.Datetime | None
 		state: DF.Data | None
 		status: DF.Literal["Open", "Approved", "Rejected"]
 		total_payable_amount: DF.Currency
@@ -97,14 +103,20 @@ class LoanApplication(Document):
 	def before_save(self):
 		if self.applicant_type == "Customer":
 			if not self.applicant:
+				existing = customer_for_email(self.applicant_email_address)
+				if existing:
+					self.applicant = existing
+					if customer_owning_email(self.applicant_email_address) == existing:
+						link_portal_user(existing, get_user_by_email(self.applicant_email_address))
+					return
+
 				if not (self.applicant_name or "").strip():
 					frappe.throw(_("First Name is required to create a new Customer."))
 
 				customer = frappe.new_doc("Customer")
 				customer.customer_name = self.applicant_name
-				customer.type = "Company"
-				customer.mobile_number = self.applicant_phone_number
-				customer.email_address = self.applicant_email_address
+				customer.customer_type = "Company"
+				customer.mobile_no = self.applicant_phone_number
 				# need to save customer first to link back from contact and address
 				customer.save()
 
@@ -144,6 +156,8 @@ class LoanApplication(Document):
 				customer.save()
 
 				self.applicant = customer.name
+
+				link_portal_user(customer.name, get_user_by_email(self.applicant_email_address))
 
 	def validate_status_change(self):
 		# status is editable after submit, but not once a loan exists
@@ -417,6 +431,9 @@ def create_loan_security_assignment(loan_application: str | None = None, loan: s
 				"qty": pledge.get("qty"),
 				"loan_security_price": pledge.get("loan_security_price"),
 				"haircut": pledge.get("haircut"),
+				"lien_reference": pledge.get("lien_reference"),
+				"mutual_fund_holding": pledge.get("mutual_fund_holding"),
+				"purchase_date": pledge.get("purchase_date"),
 			},
 		)
 

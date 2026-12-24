@@ -65,6 +65,7 @@ class LoanProduct(Document):
 		penalty_receivable_account: DF.Link | None
 		penalty_suspense_account: DF.Link | None
 		penalty_waiver_account: DF.Link | None
+		portal_applicant_type: DF.Literal["", "Individual", "Business"]
 		product_code: DF.Data
 		product_name: DF.Data
 		rate_of_interest: DF.Percent
@@ -72,6 +73,7 @@ class LoanProduct(Document):
 		repayment_schedule_type: DF.Literal["", "Monthly as per repayment start date", "Pro-rated calendar months", "Monthly as per cycle date", "Line of Credit", "Flat Interest Rate"]
 		same_as_regular_interest_accounts: DF.Check
 		sanctioned_amount_tolerance_percentage: DF.Percent
+		show_on_portal: DF.Check
 		security_deposit_account: DF.Link | None
 		subsidy_adjustment_account: DF.Link | None
 		suspense_collection_account: DF.Link | None
@@ -210,3 +212,47 @@ def get_default_charge_accounts(charge_type: str, company: str):
 	}
 
 	return out
+
+
+# Used for additional interest when "Same as regular interest accounts" is ticked
+REGULAR_INTEREST_ACCOUNTS = {
+	"additional_interest_income": "interest_income_account",
+	"additional_interest_accrued": "interest_accrued_account",
+	"additional_interest_receivable": "interest_receivable_account",
+	"additional_interest_suspense": "suspense_interest_income",
+	"additional_interest_waiver": "interest_waiver_account",
+}
+
+
+def get_loan_product_accounts(loan_product, fields):
+	regular = REGULAR_INTEREST_ACCOUNTS
+	regular_fields = [regular[field] for field in fields if field in regular]
+	fieldnames = list(dict.fromkeys([*fields, *regular_fields, "same_as_regular_interest_accounts"]))
+	accounts = frappe.db.get_value("Loan Product", loan_product, fieldnames, as_dict=1, cache=True)
+
+	if accounts and accounts.same_as_regular_interest_accounts:
+		for field in fields:
+			if field in regular:
+				accounts[field] = accounts.get(regular[field])
+
+	return accounts
+
+
+def get_loan_product_account(loan_product, field):
+	if not field:
+		return None
+	return (get_loan_product_accounts(loan_product, [field]) or {}).get(field)
+
+
+def validate_suspense_account(accounts, field, loan_product):
+	"""NPA loans move overdue interest to a suspense account, which only the lender can choose"""
+	if not accounts.get(field):
+		if accounts.get("same_as_regular_interest_accounts"):
+			field = REGULAR_INTEREST_ACCOUNTS.get(field, field)
+		frappe.throw(
+			_(
+				"Please set {0} in Loan Product {1} to move the overdue interest of NPA loans to suspense"
+			).format(
+				frappe.bold(_(frappe.get_meta("Loan Product").get_label(field))), frappe.bold(loan_product)
+			)
+		)
