@@ -20,6 +20,10 @@ from lending.loan_management.controllers.loan_controller import LoanController
 from lending.loan_management.doctype.loan_limit_change_log.loan_limit_change_log import (
 	create_loan_limit_change_log,
 )
+from lending.loan_management.doctype.loan_product.loan_product import (
+	get_loan_product_account,
+	get_loan_product_accounts,
+)
 from lending.loan_management.doctype.loan_security_assignment.loan_security_assignment import (
 	update_loan_securities_values,
 )
@@ -141,6 +145,7 @@ class LoanRepayment(LoanController):
 			self.validate_open_disbursement()
 		self.no_repayments_during_moratorium()
 		self.validate_value_date_after_restructure()
+		self.validate_value_date_after_migrated_penalty()
 		self.check_future_entries()
 		self.set_partner_payment_ratio()
 
@@ -908,6 +913,13 @@ class LoanRepayment(LoanController):
 			if self.loan_disbursement not in disbursements:
 				frappe.throw(_("Invalid Loan Disbursement linked for payment"))
 
+	def validate_value_date_after_migrated_penalty(self):
+		from lending.loan_management.doctype.loan_interest_accrual.loan_interest_accrual import (
+			validate_date_after_migrated_penalty,
+		)
+
+		validate_date_after_migrated_penalty(self.against_loan, self.value_date, self.loan_disbursement)
+
 	def validate_value_date_after_restructure(self):
 		from lending.loan_management.doctype.loan_repayment_repost.loan_repayment_repost import (
 			get_last_restructure,
@@ -1019,6 +1031,18 @@ class LoanRepayment(LoanController):
 			"Principal Adjustment",
 		]:
 			frappe.throw(_("Repayment cannot be made for closed loan"))
+
+		if (
+			self.repayment_type
+			in (
+				"Principal Capitalization",
+				"Interest Capitalization",
+				"Penalty Capitalization",
+				"Charges Capitalization",
+			)
+			and not self.loan_restructure
+		):
+			frappe.throw(_("{0} can only be done through Loan Restructure").format(_(self.repayment_type)))
 
 		if self.repayment_type == "Full Settlement":
 			filters = {
@@ -1538,6 +1562,7 @@ class LoanRepayment(LoanController):
 			"Security Deposit Adjustment",
 			"Interest Waiver",
 			"Penalty Waiver",
+			"Charge Payment",
 		):
 			loan = frappe.qb.DocType("Loan")
 
@@ -1721,7 +1746,7 @@ class LoanRepayment(LoanController):
 						amount_paid -= pending_interest
 
 			unbooked_penalty = flt(amounts.get("unbooked_penalty"))
-			if unbooked_penalty > 0 and self.repayment_type != "Interest Waiver":
+			if unbooked_penalty > 0 and self.repayment_type not in ("Interest Waiver", "Interest Carry Forward"):
 				if unbooked_penalty > amount_paid:
 					self.total_penalty_paid += amount_paid
 					self.unbooked_penalty_paid += amount_paid
@@ -1745,7 +1770,8 @@ class LoanRepayment(LoanController):
 
 			if self.repayment_type not in (
 				"Interest Waiver", "Penalty Waiver", "Charges Waiver",
-				"Penalty Capitalization", "Interest Capitalization", "Charges Capitalization"
+				"Penalty Capitalization", "Interest Capitalization", "Charges Capitalization",
+				"Interest Carry Forward"
 			) and not (
 				# Partial Settlement doesn't auto-waive leftover interest/penalty like
 				# Full Settlement/Write Off flows do, so any amount that couldn't be
@@ -1758,7 +1784,7 @@ class LoanRepayment(LoanController):
 			elif self.repayment_type in ("Penalty Waiver", "Penalty Capitalization"):
 				self.total_penalty_paid += amount_paid
 				amount_paid = 0
-			elif self.repayment_type in ("Interest Waiver", "Interest Capitalization"):
+			elif self.repayment_type in ("Interest Waiver", "Interest Capitalization", "Interest Carry Forward"):
 				self.total_interest_paid += amount_paid
 				amount_paid = 0
 
@@ -2061,6 +2087,14 @@ class LoanRepayment(LoanController):
 				pending_amount = self.adjust_component(pending_amount, "BPI", demands)
 				if self.is_term_loan:
 					pending_amount = self.adjust_component(pending_amount, "EMI", demands)
+				else:
+					pending_amount = self.adjust_component(
+						pending_amount, "Normal", demands, demand_subtype="Interest"
+					)
+					if pending_amount > 0:
+						pending_amount = self.adjust_component(
+							pending_amount, "EMI", demands, demand_subtype="Interest"
+						)
 			if d.demand_type == "Principal" and pending_amount > 0:
 				pending_amount = self.adjust_component(pending_amount, "Normal", demands)
 				if self.is_term_loan:
@@ -2245,8 +2279,7 @@ class LoanRepayment(LoanController):
 		gle_map = []
 		payment_account = self.get_payment_account()
 
-		account_details = frappe.get_cached_value(
-			"Loan Product",
+		account_details = get_loan_product_accounts(
 			self.loan_product,
 			[
 				"interest_receivable_account",
@@ -2262,7 +2295,6 @@ class LoanRepayment(LoanController):
 				"write_off_recovery_account",
 				"customer_refund_account",
 			],
-			as_dict=1,
 		)
 
 		if flt(self.principal_amount_paid, precision) > 0:
@@ -2563,6 +2595,7 @@ class LoanRepayment(LoanController):
 			"Loan Closure": "payment_account",
 			"Principal Adjustment": "loan_account",
 			"Interest Adjustment": "security_deposit_account",
+			"Interest Carry Forward": "interest_income_account",
 			"Security Deposit Adjustment": "security_deposit_account",
 			"Subsidy Adjustments": "subsidy_adjustment_account",
 			"Interest Capitalization": "loan_account",
@@ -2587,10 +2620,8 @@ class LoanRepayment(LoanController):
 			else:
 				payment_account = self.payment_account
 		else:
-			payment_account = frappe.get_cached_value(
-				"Loan Product",
-				self.loan_product,
-				payment_account_field_map.get(self.repayment_type),
+			payment_account = get_loan_product_account(
+				self.loan_product, payment_account_field_map.get(self.repayment_type)
 			)
 
 		if not payment_account:
@@ -2697,18 +2728,23 @@ class LoanRepayment(LoanController):
 
 	def no_repayments_during_moratorium(self):
 		if self.repayment_type in ("Pre Payment", "Advance Payment"):
-			moratorium_end_date = frappe.db.get_value(
-				"Loan Repayment Schedule",
-				{"loan": self.against_loan, "docstatus": 1, "status": "Active"},
-				"moratorium_end_date",
-			)
+			moratorium_end_date = get_moratorium_end_date(self.against_loan, self.value_date)
 			if moratorium_end_date:
-				if get_datetime(moratorium_end_date) >= get_datetime(self.value_date):
-					frappe.throw(
-						_(
-							"Cannot make Advance or Pre Payments during moratorium period. (Moratorium End Date: {}, Posting Date: {})"
-						).format(moratorium_end_date, self.value_date)
-					)
+				frappe.throw(
+					_(
+						"Cannot make Advance or Pre Payments during moratorium period. (Moratorium End Date: {}, Posting Date: {})"
+					).format(moratorium_end_date, self.value_date)
+				)
+
+
+def get_moratorium_end_date(loan, value_date):
+	moratorium_end_date = frappe.db.get_value(
+		"Loan Repayment Schedule",
+		{"loan": loan, "docstatus": 1, "status": "Active"},
+		"moratorium_end_date",
+	)
+	if moratorium_end_date and get_datetime(moratorium_end_date) >= get_datetime(value_date):
+		return moratorium_end_date
 
 
 def create_repayment_entry(
@@ -2914,7 +2950,7 @@ def get_demand_type(payment_type):
 	demand_type = None
 	demand_subtype = None
 
-	if payment_type in ("Interest Waiver", "Interest Capitalization"):
+	if payment_type in ("Interest Waiver", "Interest Capitalization", "Interest Carry Forward"):
 		demand_type = "EMI"
 		demand_subtype = "Interest"
 	elif payment_type in ("Penalty Waiver", "Penalty Capitalization"):
@@ -2941,6 +2977,10 @@ def get_amounts(
 	demand_type, demand_subtype = get_demand_type(payment_type)
 
 	against_loan_doc = frappe.get_doc("Loan", against_loan, for_update=for_update)
+	if demand_subtype == "Interest" and not against_loan_doc.is_term_loan:
+		# Interest of a demand loan is a Normal demand, or an EMI demand if it came from Data Import
+		demand_type = None
+
 	unpaid_demands = get_unpaid_demands(
 		against_loan_doc.name,
 		posting_date,
